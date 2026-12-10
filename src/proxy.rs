@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------------
@@ -1226,7 +1227,7 @@ async fn try_cfproxy_base_domain(
     let domain = format!("kws{}.{}", dc, base_domain);
     ldebug!(" CF try {}", domain);
 
-    let (ws, resolved_ip, err) = cf_connect_domain(&domain, ws_path, 5.0).await;
+    let (ws, resolved_ip, err) = cf_connect_domain(&domain, ws_path).await;
     if let Some(e) = err {
         // Cooldown ставим ТОЛЬКО при HTTP 429, иначе любой reset/timeout
         // выжигал бы домены и плодил лавину cooldown.
@@ -1279,62 +1280,44 @@ async fn cfproxy_acquire_ws(
     let m_tag = if is_media { " media" } else { "" };
     ldebug!(" CF fallback DC{}{}: {} домен(ов)", dc, m_tag, ordered.len());
 
-    let mut ws: Option<RawWebSocket> = None;
-    let mut chosen_domain = String::new();
-
-    if !ordered.is_empty() && !ordered[0].is_empty() {
-        let (w, d) = try_cfproxy_base_domain(dc, &ordered[0], ws_path).await;
-        ws = w;
-        chosen_domain = d;
-    }
-
-    if ws.is_none() && ordered.len() > 1 {
-        let remaining_domains: Vec<String> = ordered[1..].to_vec();
-        let sem = Arc::new(tokio::sync::Semaphore::new(CFPROXY_FALLBACK_PARALLEL));
-        let mut handles = Vec::new();
-        for bd in remaining_domains {
-            let sem = sem.clone();
-            let cancel = cancel_token.clone();
-            let ws_path = ws_path.to_string();
-            handles.push(tokio::spawn(async move {
-                tokio::select! {
-                    _ = cancel.cancelled() => None,
-                    r = async {
-                        let _p = sem.acquire().await.ok()?;
-                        let (w, d) = try_cfproxy_base_domain(dc, &bd, &ws_path).await;
-                        w.map(|ws| (ws, d))
-                    } => r,
-                }
-            }));
+    let connection = async {
+        let mut domains = ordered.into_iter();
+        let preferred = domains.next()?;
+        let (ws, domain) = try_cfproxy_base_domain(dc, &preferred, ws_path).await;
+        if let Some(ws) = ws {
+            return Some((ws, domain));
         }
-        for h in handles {
-            if let Ok(Some((w, d))) = h.await {
-                if ws.is_none() {
-                    ws = Some(w);
-                    chosen_domain = d;
-                } else {
-                    tokio::spawn(async move {
-                        w.close().await;
-                    });
-                }
+
+        let mut attempts = JoinSet::new();
+        loop {
+            while attempts.len() < CFPROXY_FALLBACK_PARALLEL {
+                let Some(domain) = domains.next() else { break };
+                let path = ws_path.to_owned();
+                attempts.spawn(async move {
+                    let (ws, domain) = try_cfproxy_base_domain(dc, &domain, &path).await;
+                    ws.map(|ws| (ws, domain))
+                });
+            }
+            match attempts.join_next().await {
+                Some(Ok(Some(connection))) => return Some(connection),
+                Some(_) => continue,
+                None => return None,
             }
         }
-    }
+    };
 
-    match ws {
-        Some(w) => {
-            if !chosen_domain.is_empty() {
-                if crate::balancer::BALANCER.write().update_domain_for_dc(dc, &chosen_domain) {
-                    linfo!(" CF домен для DC{} -> {}", dc, chosen_domain);
-                }
-            }
-            Some((w, chosen_domain))
+    let result = tokio::select! {
+        _ = cancel_token.cancelled() => return None,
+        result = tokio::time::timeout(CFPROXY_ROUTE_TIMEOUT, connection) => result.ok().flatten(),
+    };
+    if let Some((_, chosen_domain)) = &result {
+        if crate::balancer::BALANCER.write().update_domain_for_dc(dc, chosen_domain) {
+            linfo!(" CF домен для DC{} -> {}", dc, chosen_domain);
         }
-        None => {
-            lwarn!(" CF fallback DC{}{}: все CF домены недоступны", dc, m_tag);
-            None
-        }
+    } else {
+        ldebug!(" CF fallback DC{}{}: маршрут не найден", dc, m_tag);
     }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,7 +1352,7 @@ where
     let use_cf = CFPROXY_ENABLED.load(Ordering::Relaxed) && !is_test;
     let worker_domains = CF_WORKER_DOMAINS.read().clone();
     let ws_path = ws_path_for(is_test);
-    let secure_port = if DISABLE_SECURE.load(Ordering::Relaxed) { 80 } else { 443 };
+    let tcp_port = 443;
     let use_worker = !worker_domains.is_empty() && !fallback_dst.is_empty() && !is_test;
 
     // Шаг 1: worker-ws (без halves) — порт _cfproxy_worker_fallback.
@@ -1480,13 +1463,13 @@ where
     if !fallback_dst.is_empty() {
         linfo!(
             "[{}] DC{}{} -> TCP fallback to {}:{}",
-            label, dc, m_tag, fallback_dst, secure_port
+            label, dc, m_tag, fallback_dst, tcp_port
         );
         return tcp_fallback(
             conn_read,
             conn_write,
             &fallback_dst,
-            secure_port,
+            tcp_port,
             relay_init,
             label,
             (
@@ -2134,7 +2117,13 @@ pub async fn run_proxy(
         *m = dc_opt_map.clone();
     }
 
-    start_cfproxy_refresh();
+    let cancel_refresh = cancel_root.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = cancel_refresh.cancelled() => {}
+            _ = refresh_cfproxy_domains() => {}
+        }
+    });
 
     {
         let p = pools.clone();

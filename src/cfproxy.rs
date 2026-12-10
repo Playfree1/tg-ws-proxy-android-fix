@@ -1,13 +1,23 @@
 use crate::config::*;
-use crate::ws::{is_http_status_error, ws_connect_once, RawWebSocket, WsError};
+use crate::ws::{is_http_status_error, ws_connect_once_full, RawWebSocket, WsError};
 use crate::{ldebug, lerror, linfo, lwarn};
+use parking_lot::RwLock;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 use once_cell::sync::Lazy;
 static CFPROXY_SEM: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(CFPROXY_GLOBAL_PARALLEL));
+static CF_TLS_RETRY_AT: Lazy<RwLock<HashMap<String, Instant>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
+const CF_TLS_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+pub fn clear_cf_tls_cooldowns() {
+    CF_TLS_RETRY_AT.write().clear();
+}
 
 // ---------------------------------------------------------------------------
 // Domain decoding
@@ -297,30 +307,28 @@ pub fn init_cfproxy_domains() {
     }
 }
 
-pub fn start_cfproxy_refresh() {
+pub async fn refresh_cfproxy_domains() {
     // Порт proxy/config.py::start_cfproxy_domain_refresh: сначала пробуем
     // обновить сразу (до 3 попыток), затем раз в час фоновым таском.
     // На мобиле уважаем свежесть дискового кеша для первой попытки.
     if !should_refresh_cfproxy_domains() {
         ldebug!(" CF: кеш свежий, откладываю обновление списка на час");
     }
-    tokio::spawn(async move {
-        if should_refresh_cfproxy_domains() {
-            for _ in 0..3 {
-                if try_refresh_cfproxy_domains().await {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_secs(10)).await;
+    if should_refresh_cfproxy_domains() {
+        for _ in 0..3 {
+            if try_refresh_cfproxy_domains().await {
+                break;
             }
-            if CFPROXY.read().domains.is_empty() {
-                ldebug!(" CF: обновить список доменов не удалось, остаюсь на кеше/встроенном списке");
-            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
-        loop {
-            tokio::time::sleep(CFPROXY_REFRESH_INTERVAL).await;
-            try_refresh_cfproxy_domains().await;
+        if CFPROXY.read().domains.is_empty() {
+            ldebug!(" CF: обновить список доменов не удалось, остаюсь на кеше/встроенном списке");
         }
-    });
+    }
+    loop {
+        tokio::time::sleep(CFPROXY_REFRESH_INTERVAL).await;
+        try_refresh_cfproxy_domains().await;
+    }
 }
 
 pub async fn try_refresh_cfproxy_domains() -> bool {
@@ -564,50 +572,62 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
 // cfConnectDomain
 // ---------------------------------------------------------------------------
 
-fn new_timed_attempt_timeout(base: Duration, phase: Duration) -> Duration {
-    let mut eff = base;
-    if eff <= Duration::ZERO {
-        eff = Duration::from_secs(5);
-    }
-    if eff > phase {
-        eff = phase;
-    }
-    eff
-}
-
 pub async fn cf_connect_domain(
     domain: &str,
     path: &str,
-    timeout: f64,
 ) -> (Option<RawWebSocket>, String, Option<WsError>) {
-    let path = if path.is_empty() { "/apiws" } else { path };
-
-    let attempt_timeout = crate::ws::ws_connect_timeout(timeout);
-    let mut phase_timeout = attempt_timeout;
-    if phase_timeout > CFPROXY_DIAL_PHASE_TIMEOUT {
-        phase_timeout = CFPROXY_DIAL_PHASE_TIMEOUT;
+    let tls_in_cooldown = CF_TLS_RETRY_AT
+        .read()
+        .get(domain)
+        .is_some_and(|until| *until > Instant::now());
+    let mut secure = !DISABLE_SECURE.load(Ordering::Relaxed) && !tls_in_cooldown;
+    let timeout = CFPROXY_DIAL_PHASE_TIMEOUT;
+    let mut error = match tokio::time::timeout(
+        timeout,
+        ws_connect_once_full(domain, domain, path, timeout, None, secure),
+    )
+    .await
+    {
+        Ok(Ok(ws)) => return (Some(ws), String::new(), None),
+        Ok(Err(err)) => err,
+        Err(_) => WsError::Timeout,
+    };
+    if is_http_status_error(&error, 429) {
+        return (None, String::new(), Some(error));
     }
 
-    let host_timeout = new_timed_attempt_timeout(phase_timeout, phase_timeout);
-    match ws_connect_once(domain, domain, path, host_timeout).await {
-        Ok(ws) => return (Some(ws), String::new(), None),
-        Err(host_err) => {
-            if is_http_status_error(&host_err, 429) {
-                return (None, String::new(), Some(host_err));
-            }
-            let resolved_ip = resolve_doh(domain).await.unwrap_or_default();
-            if resolved_ip.is_empty() {
-                ldebug!(" CF DNS {} -> no result", domain);
-                return (None, String::new(), Some(host_err));
-            }
-            ldebug!(" CF DNS {} -> {}", domain, resolved_ip);
-            let ip_timeout = new_timed_attempt_timeout(phase_timeout, phase_timeout);
-            match ws_connect_once(&resolved_ip, domain, path, ip_timeout).await {
-                Ok(ws) => (Some(ws), resolved_ip, None),
-                Err(e) => (None, resolved_ip, Some(e)),
-            }
+    // A mobile network may signal that the TLS route is unavailable immediately.
+    if secure && error.is_route_error() {
+        {
+            let now = Instant::now();
+            let mut retry_at = CF_TLS_RETRY_AT.write();
+            retry_at.retain(|_, until| *until > now);
+            retry_at.insert(domain.to_owned(), now + CF_TLS_RETRY_DELAY);
+        }
+        ldebug!(" CF TLS route unavailable for {}; trying WS on port 80", domain);
+        secure = false;
+        match tokio::time::timeout(
+            timeout,
+            ws_connect_once_full(domain, domain, path, timeout, None, secure),
+        )
+        .await
+        {
+            Ok(Ok(ws)) => return (Some(ws), String::new(), None),
+            Ok(Err(err)) => error = err,
+            Err(_) => return (None, String::new(), Some(error)),
         }
     }
+
+    if matches!(error, WsError::Io(_)) {
+        if let Some(ip) = resolve_doh(domain).await {
+            ldebug!(" CF DNS {} -> {}", domain, ip);
+            return match ws_connect_once_full(&ip, domain, path, timeout, None, secure).await {
+                Ok(ws) => (Some(ws), ip, None),
+                Err(err) => (None, ip, Some(err)),
+            };
+        }
+    }
+    (None, String::new(), Some(error))
 }
 
 pub fn log_cf_conn_error(msg: &str, err: &WsError) {

@@ -16,7 +16,7 @@ object ProxyController {
         settingsStore.migrateLegacyDefaults()
         val portText = settingsStore.port.first()
         val port = portText.toIntOrNull()
-        if (port == null) {
+        if (port == null || port !in 1..65535) {
             if (showInvalidPortToast) {
                 Toast.makeText(context, context.getString(R.string.invalid_port), Toast.LENGTH_SHORT).show()
             }
@@ -34,7 +34,10 @@ object ProxyController {
         val secretKey = ensureSecretKey(settingsStore)
 
         val parsedIps = buildList {
-            if (!isDcAuto) {
+            if (isDcAuto) {
+                appendDc(2, SettingsStore.DEFAULT_DIRECT_DC2_IP)
+                appendDc(4, SettingsStore.DEFAULT_DIRECT_DC4_IP)
+            } else {
                 appendDc(1, settingsStore.dc1.first())
                 appendDc(2, settingsStore.dc2.first())
                 appendDc(3, settingsStore.dc3.first())

@@ -5,12 +5,20 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val localBuild = providers.gradleProperty("localBuild").map(String::toBoolean).getOrElse(false)
+val proxyNativeDir = providers.gradleProperty("proxyNativeDir").getOrElse("src/main/jniLibs")
+
 android {
     namespace = "com.amurcanov.tgwsproxy"
     compileSdk = 35
 
     defaultConfig {
         applicationId = "com.amurcanov.tgwsproxy"
+        if (localBuild) {
+            applicationIdSuffix = ".local"
+            versionNameSuffix = "-local"
+        }
+        manifestPlaceholders["appLabel"] = if (localBuild) "TG WS Proxy Local" else "@string/app_name"
         targetSdk = 35
         versionCode = 123
         versionName = "1.2.3"
@@ -121,7 +129,7 @@ android {
     }
     sourceSets {
         getByName("main") {
-            jniLibs.srcDirs("src/main/jniLibs")
+            jniLibs.setSrcDirs(listOf(proxyNativeDir))
         }
     }
 }

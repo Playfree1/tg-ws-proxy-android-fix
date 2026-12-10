@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">Telegram WS Proxy</string>
     <string name="status_connecting">Подключение</string>
-    <string name="status_connected">Подключено</string>
+    <string name="status_connected">Прокси запущен</string>
     <string name="status_disconnected">Отключено</string>
     <string name="section_launch">Запуск</string>
     <string name="apply_in_telegram">Применить в Telegram</string>
